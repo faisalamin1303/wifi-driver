@@ -24,7 +24,7 @@ static int callback_scan(struct nl_msg *msg, void *arg) {
               genlmsg_attrlen(gnlh, 0), NULL);
 
     if (!tb[NL80211_ATTR_BSS]) {
-        printf("No BSS info found.\n");
+        // printf("No BSS info found in this message.\n"); 
         return NL_SKIP;
     }
 
@@ -42,13 +42,42 @@ static int callback_scan(struct nl_msg *msg, void *arg) {
         
         if (bss[NL80211_BSS_SIGNAL_MBM]) {
              // signal is in mBm (1/100 dBm). e.g. -5000 = -50.00 dBm
-            int signal_mbm = nla_get_u32(bss[NL80211_BSS_SIGNAL_MBM]);
+            int signal_mbm = (int)nla_get_u32(bss[NL80211_BSS_SIGNAL_MBM]);
             printf(" Signal: %d.%02d dBm", signal_mbm / 100, (signal_mbm % 100));
+        }
+        
+        if (bss[NL80211_BSS_INFORMATION_ELEMENTS]) {
+            // Here you could parse SSID from IEs
+            // Note: SSID is inside the IEs, not a direct attribute of BSS in recent kernels usually, 
+            // though sometimes NL80211_BSS_STATUS triggers it.
+            // For simplicity we just print that we found it.
         }
         printf("\n");
         
     }
 
+    return NL_SKIP;
+}
+
+static int callback_if_info(struct nl_msg *msg, void *arg) {
+    struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
+    struct nlattr *tb[NL80211_ATTR_MAX + 1];
+
+    nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
+              genlmsg_attrlen(gnlh, 0), NULL);
+
+    if (tb[NL80211_ATTR_IFNAME] && tb[NL80211_ATTR_IFINDEX]) {
+        char *ifname = nla_get_string(tb[NL80211_ATTR_IFNAME]);
+        int ifidx = nla_get_u32(tb[NL80211_ATTR_IFINDEX]);
+        
+        printf("Found Interface: %s (Index: %d)\n", ifname, ifidx);
+        
+        // Store the first interface index we find into our argument
+        int *main_if_index = (int *)arg;
+        if (*main_if_index == 0) {
+            *main_if_index = ifidx;
+        }
+    }
     return NL_SKIP;
 }
 
@@ -67,16 +96,30 @@ int main(int argc, char **argv) {
         return -1;
     }
 
-    // 1. Trigger Scan (Simplification: Assuming interface index 3 for 'wlan0' - normally find this dynamically)
-    // Note: To properly run this, you need to pass the proper IFINDEX via command line.
-    // For this example, we assume the user will just compile and run to test header compatibility.
+    // 1. Enumerate All Interfaces
+    // We switch from searching for "wlan0" to DUMPing all interfaces.
+    // This allows us to see what really exists (wlan1, wlan2, etc.)
+    int if_index = 0;
+    struct nl_msg *msg_idx = nlmsg_alloc();
+    genlmsg_put(msg_idx, NL_AUTO_PORT, NL_AUTO_SEQ, family_id, 0, NLM_F_DUMP, NL80211_CMD_GET_INTERFACE, 0);
     
+    nl_send_auto(sk, msg_idx);
+    nl_socket_modify_cb(sk, NL_CB_VALID, NL_CB_CUSTOM, callback_if_info, &if_index);
+    nl_recvmsgs_default(sk);
+    nlmsg_free(msg_idx);
+
+    if (if_index == 0) {
+        fprintf(stderr, "No wireless interfaces found. Check mac80211_hwsim or physical wifi.\n");
+        nl_socket_free(sk);
+        return -1;
+    }
+    printf("Using interface index: %d for scanning.\n", if_index);
+
     // 2. Dump Scan Results
     struct nl_msg *msg = nlmsg_alloc();
     // Using NL80211_CMD_GET_SCAN to retrieve cached results
     genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, family_id, 0, NLM_F_DUMP, NL80211_CMD_GET_SCAN, 0);
-    // Hardcoded IFINDEX just for compiling demonstration - replace with real look up
-    nla_put_u32(msg, NL80211_ATTR_IFINDEX, 3); 
+    nla_put_u32(msg, NL80211_ATTR_IFINDEX, if_index); 
 
     nl_send_auto(sk, msg);
     nl_socket_modify_cb(sk, NL_CB_VALID, NL_CB_CUSTOM, callback_scan, NULL);
@@ -86,4 +129,3 @@ int main(int argc, char **argv) {
     nl_socket_free(sk);
     return 0;
 }
-
